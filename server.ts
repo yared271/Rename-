@@ -229,8 +229,11 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`eFayda Bot server running on http://localhost:${PORT}`);
-    // Connect automatically if TELEGRAM_BOT_TOKEN secret is set in environment
-    void bot.initFromEnv();
+    // Auto-connect in production/Render; keep dev preview idle so it never conflicts with Render
+    const isRender = Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL);
+    if (isProduction || isRender || process.env.BOT_AUTO_START === 'true') {
+      void bot.initFromEnv();
+    }
   });
 }
 

@@ -7,8 +7,10 @@ import {
   SAMPLE_FILENAME,
   formatBytes,
   formatRenamedFilename,
+  hasPdfMagicBytes,
   isValidPdfFileName,
   sanitizePrefix,
+  shouldInspectBytesForPdf,
   shouldUseCaptionAsName,
 } from '../lib/rename.ts';
 import type {
@@ -65,6 +67,7 @@ interface TelegramDocument {
 
 interface TelegramMessage {
   message_id: number;
+  message_thread_id?: number;
   from?: TelegramUser;
   chat: { id: number; type: string };
   text?: string;
@@ -87,6 +90,9 @@ interface TelegramCallbackQuery {
 interface TelegramUpdate {
   update_id: number;
   message?: TelegramMessage;
+  edited_message?: TelegramMessage;
+  channel_post?: TelegramMessage;
+  edited_channel_post?: TelegramMessage;
   callback_query?: TelegramCallbackQuery;
 }
 
@@ -266,7 +272,24 @@ export class EfaydaTelegramBot {
     }
 
     try {
-      await this.connect(envToken, 'env', true);
+      const publicUrl =
+        process.env.RENDER_EXTERNAL_URL?.trim() || process.env.APP_URL?.trim() || '';
+      const useWebhook =
+        Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL) &&
+        /^https:\/\//i.test(publicUrl) &&
+        !publicUrl.includes('MY_APP_URL') &&
+        process.env.BOT_FORCE_POLLING !== 'true';
+
+      if (useWebhook) {
+        await this.connect(envToken, 'env', false);
+        try {
+          await this.setWebhook(publicUrl);
+        } catch {
+          await this.startPolling();
+        }
+      } else {
+        await this.connect(envToken, 'env', true);
+      }
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : 'Failed to connect bot from environment.';
     }
@@ -309,7 +332,17 @@ export class EfaydaTelegramBot {
 
       const data = (await res.json()) as TelegramResponse<T>;
       if (!data.ok) {
-        throw new Error(data.description || `Telegram API error (${res.status}).`);
+        const err = new Error(data.description || `Telegram API error (${res.status}).`) as Error & {
+          errorCode?: number;
+          retryAfterSec?: number;
+        };
+        err.errorCode = data.error_code ?? res.status;
+        const retryAfter = (data as { parameters?: { retry_after?: number } }).parameters
+          ?.retry_after;
+        if (typeof retryAfter === 'number') {
+          err.retryAfterSec = retryAfter;
+        }
+        throw err;
       }
       return data;
     } finally {
@@ -318,6 +351,36 @@ export class EfaydaTelegramBot {
         options.signal.removeEventListener('abort', onParentAbort);
       }
     }
+  }
+
+  private async callTelegramWithRetry<T>(
+    method: string,
+    bodyFactory: () => Record<string, unknown> | FormData,
+    options?: { timeoutMs?: number; retries?: number }
+  ): Promise<TelegramResponse<T>> {
+    const retries = options?.retries ?? 2;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await this.callTelegram<T>(method, bodyFactory(), {
+          timeoutMs: options?.timeoutMs,
+        });
+      } catch (err) {
+        const coded = err as Error & { errorCode?: number; retryAfterSec?: number };
+        const code = coded.errorCode;
+        const isTransient =
+          code === 429 ||
+          (typeof code === 'number' && code >= 500) ||
+          !code;
+        if (!isTransient || attempt === retries) {
+          throw err;
+        }
+        const delayMs = coded.retryAfterSec
+          ? Math.min(coded.retryAfterSec * 1000, 10000)
+          : 500 * (attempt + 1);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+    throw new Error(`Telegram ${method} failed after retries.`);
   }
 
   async connect(
@@ -446,7 +509,13 @@ export class EfaydaTelegramBot {
     await this.callTelegram('setWebhook', {
       url: webhookUrl,
       secret_token: this.webhookSecret,
-      allowed_updates: ['message', 'callback_query'],
+      allowed_updates: [
+        'message',
+        'edited_message',
+        'channel_post',
+        'edited_channel_post',
+        'callback_query',
+      ],
       max_connections: 40,
       drop_pending_updates: false,
     });
@@ -483,7 +552,13 @@ export class EfaydaTelegramBot {
           {
             offset: this.pollingOffset,
             timeout: 25,
-            allowed_updates: ['message', 'callback_query'],
+            allowed_updates: [
+              'message',
+              'edited_message',
+              'channel_post',
+              'edited_channel_post',
+              'callback_query',
+            ],
           },
           { signal: abort.signal, timeoutMs: 32000 }
         );
@@ -620,8 +695,13 @@ export class EfaydaTelegramBot {
       return;
     }
 
-    if (update.message) {
-      await this.handleMessage(update.message);
+    const incomingMessage =
+      update.message ||
+      update.edited_message ||
+      update.channel_post ||
+      update.edited_channel_post;
+    if (incomingMessage) {
+      await this.handleMessage(incomingMessage);
     }
   }
 
@@ -743,6 +823,11 @@ export class EfaydaTelegramBot {
       return;
     }
 
+    // In groups/channels, ignore plain non-command chat messages to avoid noise
+    if (message.chat.type !== 'private') {
+      return;
+    }
+
     const style = this.getUserStyle(userId);
     const tip = this.state.settings.bilingualReplies
       ? 'Please send a PDF file and I will rename it right away.\nእባክዎ የፒዲኤፍ (PDF) ፋይል ይላኩልኝ።'
@@ -758,24 +843,31 @@ export class EfaydaTelegramBot {
   private async handleDocumentMessage(message: TelegramMessage): Promise<void> {
     const doc = message.document!;
     const chatId = message.chat.id;
+    const threadId = message.message_thread_id;
     const userId = message.from?.id;
-    const originalName = doc.file_name || 'document.pdf';
+    const originalName = (doc.file_name || '').trim() || 'document.pdf';
+    const isKnownPdf = isValidPdfFileName(originalName, doc.mime_type);
+    const inspectBytes = !isKnownPdf && shouldInspectBytesForPdf(originalName, doc.mime_type);
 
-    if (!isValidPdfFileName(originalName, doc.mime_type)) {
+    if (!isKnownPdf && !inspectBytes) {
       await this.callTelegram('sendMessage', {
         chat_id: chatId,
+        ...(threadId ? { message_thread_id: threadId } : {}),
         text: this.state.settings.bilingualReplies
           ? '⚠️ Only PDF files are supported. Please send a .pdf document.\n⚠️ የሚደገፈው የPDF ፋይል ብቻ ነው።'
           : '⚠️ Only PDF files are supported. Please send a .pdf document.',
-      });
+      }).catch(() => {});
       return;
     }
 
     if (doc.file_size && doc.file_size > MAX_TELEGRAM_FILE_BYTES) {
       await this.callTelegram('sendMessage', {
         chat_id: chatId,
-        text: `⚠️ This file is ${formatBytes(doc.file_size)}. Telegram bots can only download files up to 20 MB.`,
-      });
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        text: this.state.settings.bilingualReplies
+          ? `⚠️ This file is ${formatBytes(doc.file_size)}. Telegram bots can only process files up to 20 MB.\n⚠️ ይህ ፋይል ${formatBytes(doc.file_size)} ነው፤ Telegram bot እስከ 20 MB ብቻ ይቀበላል።`
+          : `⚠️ This file is ${formatBytes(doc.file_size)}. Telegram bots can only download files up to 20 MB.`,
+      }).catch(() => {});
       return;
     }
 
@@ -806,11 +898,12 @@ export class EfaydaTelegramBot {
       const [, fileMetaRes] = await Promise.all([
         this.callTelegram('sendChatAction', {
           chat_id: chatId,
+          ...(threadId ? { message_thread_id: threadId } : {}),
           action: 'upload_document',
         }).catch(() => {}),
-        this.callTelegram<TelegramFile>('getFile', {
+        this.callTelegramWithRetry<TelegramFile>('getFile', () => ({
           file_id: doc.file_id,
-        }),
+        })),
       ]);
 
       const filePath = fileMetaRes.result?.file_path;
@@ -818,14 +911,45 @@ export class EfaydaTelegramBot {
         throw new Error('Could not retrieve file path from Telegram.');
       }
 
-      // Download straight into memory (zero temp disk I/O)
+      // Download straight into memory with a single retry on transient failure
       const downloadUrl = `${TELEGRAM_API_ORIGIN}/file/bot${this.token}/${filePath}`;
-      const downloadRes = await fetch(downloadUrl);
-      if (!downloadRes.ok) {
-        throw new Error(`Failed downloading PDF from Telegram (${downloadRes.status}).`);
+      let fileBuffer: ArrayBuffer | null = null;
+      let lastDownloadErr: unknown;
+      for (let attempt = 0; attempt <= 1; attempt++) {
+        try {
+          const downloadRes = await fetch(downloadUrl, {
+            signal: AbortSignal.timeout(45000),
+          });
+          if (!downloadRes.ok) {
+            throw new Error(`Failed downloading PDF from Telegram (${downloadRes.status}).`);
+          }
+          fileBuffer = await downloadRes.arrayBuffer();
+          break;
+        } catch (err) {
+          lastDownloadErr = err;
+          if (attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 400));
+          }
+        }
+      }
+      if (!fileBuffer) {
+        throw lastDownloadErr instanceof Error
+          ? lastDownloadErr
+          : new Error('Failed downloading file from Telegram.');
       }
 
-      const fileBuffer = await downloadRes.arrayBuffer();
+      // For extensionless or octet-stream uploads, verify actual %PDF magic bytes
+      if (inspectBytes && !hasPdfMagicBytes(fileBuffer)) {
+        await this.callTelegram('sendMessage', {
+          chat_id: chatId,
+          ...(threadId ? { message_thread_id: threadId } : {}),
+          text: this.state.settings.bilingualReplies
+            ? '⚠️ Only PDF files are supported. Please send a .pdf document.\n⚠️ የሚደገፈው የPDF ፋይል ብቻ ነው።'
+            : '⚠️ Only PDF files are supported. Please send a .pdf document.',
+        }).catch(() => {});
+        return;
+      }
+
       const pdfBlob = new Blob([fileBuffer], { type: 'application/pdf' });
 
       const captionParts: string[] = [];
@@ -840,20 +964,55 @@ export class EfaydaTelegramBot {
         captionParts.push(`@${this.botInfo.username}`);
       }
 
-      const form = new FormData();
-      form.append('chat_id', String(chatId));
-      form.append('document', pdfBlob, renamedName);
-      if (captionParts.length > 0) {
-        form.append('caption', captionParts.join('\n'));
-      }
+      const buildForm = (filename: string) => {
+        const form = new FormData();
+        form.append('chat_id', String(chatId));
+        if (threadId) {
+          form.append('message_thread_id', String(threadId));
+        }
+        form.append('disable_content_type_detection', 'true');
+        form.append('document', pdfBlob, filename);
+        if (captionParts.length > 0) {
+          form.append('caption', captionParts.join('\n'));
+        }
+        return form;
+      };
 
-      await this.callTelegram('sendDocument', form, { timeoutMs: 45000 });
+      let finalSentName = renamedName;
+      try {
+        await this.callTelegramWithRetry('sendDocument', () => buildForm(renamedName), {
+          timeoutMs: 90000,
+          retries: 2,
+        });
+      } catch (uploadErr) {
+        const coded = uploadErr as Error & { errorCode?: number };
+        // If Telegram rejects a rare Unicode/special filename, fall back to a clean ASCII name so the user always gets their PDF
+        if (coded.errorCode === 400) {
+          const asciiSafe = renamedName
+            .normalize('NFKD')
+            .replace(/[^\x20-\x7E]/g, '')
+            .replace(/\s+/g, '_')
+            .replace(/_+/g, '_')
+            .replace(/^_+|_+$/g, '');
+          const fallbackName =
+            asciiSafe && asciiSafe.toLowerCase().endsWith('.pdf') && asciiSafe.length > 4
+              ? asciiSafe
+              : `${sanitizePrefix(this.state.settings.prefix)}_document.pdf`;
+          finalSentName = fallbackName;
+          await this.callTelegramWithRetry('sendDocument', () => buildForm(fallbackName), {
+            timeoutMs: 90000,
+            retries: 1,
+          });
+        } else {
+          throw uploadErr;
+        }
+      }
 
       const durationMs = Math.max(1, Date.now() - startedAt);
 
       this.recordConversion({
         originalName,
-        renamedName,
+        renamedName: finalSentName,
         fileSizeBytes: doc.file_size || fileBuffer.byteLength,
         style,
         source: 'telegram',
@@ -866,17 +1025,21 @@ export class EfaydaTelegramBot {
       if (this.state.settings.sendSuccessMessage) {
         await this.callTelegram('sendMessage', {
           chat_id: chatId,
-          text: this.state.settings.bilingualReplies
-            ? '✅ PDF sent successfully!'
-            : '✅ PDF sent successfully!',
+          ...(threadId ? { message_thread_id: threadId } : {}),
+          text: '✅ PDF sent successfully!',
         }).catch(() => {});
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected error while renaming PDF.';
       this.lastError = msg;
+      const isTooBig = /file is too big/i.test(msg);
+      const replyText = isTooBig
+        ? '⚠️ This PDF is larger than 20 MB. Telegram bots can only download files up to 20 MB.\n⚠️ ይህ PDF ከ 20 MB ይበልጣል፤ Telegram bot እስከ 20 MB ብቻ ይቀበላል።'
+        : `❌ Could not process that PDF: ${msg}`;
       await this.callTelegram('sendMessage', {
         chat_id: chatId,
-        text: `❌ Could not process that PDF: ${msg}`,
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        text: replyText,
       }).catch(() => {});
     }
   }

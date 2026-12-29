@@ -33,9 +33,10 @@ export const NAMING_STYLE_OPTIONS: StyleOption[] = [
 ];
 
 function stripControlAndUnsafeChars(input: string): string {
-  // Remove path separators, Windows/OS reserved filename characters, and control characters
+  // Remove path separators, OS-reserved chars, control chars, and invisible zero-width/bidi chars
   return input
-    .replace(/[\x00-\x1f\x7f]/g, '')
+    .normalize('NFC')
+    .replace(/[\x00-\x1f\x7f\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
     .replace(/[\/\\:*?"<>|]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -50,7 +51,7 @@ export function sanitizePrefix(rawPrefix?: string): string {
 }
 
 export function stripPdfExtension(filename: string): string {
-  return filename.trim().replace(/\.pdf$/i, '').trim();
+  return filename.trim().replace(/(?:\.pdf[\s.]*)+$/i, '').trim();
 }
 
 function escapeRegex(value: string): string {
@@ -60,6 +61,20 @@ function escapeRegex(value: string): string {
 function stripExistingPrefix(baseName: string, prefix: string): string {
   const pattern = new RegExp(`^${escapeRegex(prefix)}[\\s_-]+`, 'i');
   return baseName.replace(pattern, '').trim();
+}
+
+function truncateUtf8(input: string, maxBytes: number): string {
+  const encoder = new TextEncoder();
+  if (encoder.encode(input).byteLength <= maxBytes) return input;
+  let bytes = 0;
+  let result = '';
+  for (const char of input) {
+    const charBytes = encoder.encode(char).byteLength;
+    if (bytes + charBytes > maxBytes) break;
+    bytes += charBytes;
+    result += char;
+  }
+  return result;
 }
 
 export function formatRenamedFilename(
@@ -83,7 +98,7 @@ export function formatRenamedFilename(
     base = 'document';
   }
 
-  // Remove trailing dots and prevent hidden dotfiles
+  // Remove trailing/leading dots and prevent hidden dotfiles
   base = base.replace(/^\.+/, '').replace(/\.+$/, '').trim() || 'document';
 
   let formattedBase: string;
@@ -104,8 +119,8 @@ export function formatRenamedFilename(
     formattedBase = snakeBase ? `${snakePrefix}_${snakeBase}` : snakePrefix;
   }
 
-  // Keep total filename safe across Telegram, Windows, macOS, and Linux
-  const safeBase = formattedBase.slice(0, 180).replace(/[\s._-]+$/, '') || prefix;
+  // Truncate safely by UTF-8 byte length (<= 180 bytes before .pdf) so Ethiopic/Unicode names never break OS or Telegram limits
+  const safeBase = truncateUtf8(formattedBase, 180).replace(/[\s._-]+$/, '') || prefix;
   return `${safeBase}.pdf`;
 }
 
@@ -150,5 +165,27 @@ export function shouldUseCaptionAsName(
 export function isValidPdfFileName(filename: string, mimeType?: string): boolean {
   const lowerName = filename.toLowerCase().trim();
   const lowerMime = (mimeType || '').toLowerCase().trim();
-  return lowerName.endsWith('.pdf') || lowerMime === 'application/pdf';
+  return /\.pdf[\s.]*$/i.test(lowerName) || lowerMime.includes('pdf');
+}
+
+export function shouldInspectBytesForPdf(filename: string, mimeType?: string): boolean {
+  return !isValidPdfFileName(filename, mimeType);
+}
+
+export function hasPdfMagicBytes(buffer: ArrayBuffer | Uint8Array): boolean {
+  const view = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const scanLength = Math.min(view.byteLength, 4096);
+  if (scanLength < 4) return false;
+  // Look for "%PDF" (0x25 0x50 0x44 0x46) anywhere in the first 4 KB (allows BOM/leading wrapper bytes)
+  for (let i = 0; i <= scanLength - 4; i++) {
+    if (
+      view[i] === 0x25 &&
+      view[i + 1] === 0x50 &&
+      view[i + 2] === 0x44 &&
+      view[i + 3] === 0x46
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
