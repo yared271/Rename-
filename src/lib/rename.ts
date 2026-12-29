@@ -51,7 +51,10 @@ export function sanitizePrefix(rawPrefix?: string): string {
 }
 
 export function stripPdfExtension(filename: string): string {
-  return filename.trim().replace(/(?:\.pdf[\s.]*)+$/i, '').trim();
+  return filename
+    .trim()
+    .replace(/(?:\.(?:pdf|bin|dat|tmp|raw)[\s.]*)+$/i, '')
+    .trim();
 }
 
 function escapeRegex(value: string): string {
@@ -168,6 +171,23 @@ export function isValidPdfFileName(filename: string, mimeType?: string): boolean
   return /\.pdf[\s.]*$/i.test(lowerName) || lowerMime.includes('pdf');
 }
 
+export function isBinLikeFileName(filename: string): boolean {
+  const lowerName = filename.toLowerCase().trim();
+  return /\.(?:bin|dat|tmp|raw)[\s.]*$/i.test(lowerName);
+}
+
+export function formatRenamedWithExtension(
+  originalName: string,
+  style: NamingStyle = 'snake',
+  customCaption?: string,
+  rawPrefix: string = DEFAULT_PREFIX,
+  extension = '.pdf'
+): string {
+  const pdfName = formatRenamedFilename(originalName, style, customCaption, rawPrefix);
+  const safeExt = extension.startsWith('.') ? extension.toLowerCase() : `.${extension.toLowerCase()}`;
+  return pdfName.replace(/\.pdf$/i, safeExt);
+}
+
 export function shouldInspectBytesForPdf(filename: string, mimeType?: string): boolean {
   return !isValidPdfFileName(filename, mimeType);
 }
@@ -188,4 +208,127 @@ export function hasPdfMagicBytes(buffer: ArrayBuffer | Uint8Array): boolean {
     }
   }
   return false;
+}
+
+export function isJpegBytes(buffer: ArrayBuffer | Uint8Array): boolean {
+  const view = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  return view.byteLength >= 3 && view[0] === 0xff && view[1] === 0xd8 && view[2] === 0xff;
+}
+
+export function isPngBytes(buffer: ArrayBuffer | Uint8Array): boolean {
+  const view = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  return (
+    view.byteLength >= 8 &&
+    view[0] === 0x89 &&
+    view[1] === 0x50 &&
+    view[2] === 0x4e &&
+    view[3] === 0x47 &&
+    view[4] === 0x0d &&
+    view[5] === 0x0a &&
+    view[6] === 0x1a &&
+    view[7] === 0x0a
+  );
+}
+
+/**
+ * Wraps raw JPEG bytes inside a minimal, valid single-page PDF 1.4 document
+ * without re-encoding. Returns null if JPEG dimensions cannot be parsed.
+ */
+export function wrapJpegInPdf(buffer: ArrayBuffer | Uint8Array): Uint8Array | null {
+  const jpeg = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (!isJpegBytes(jpeg)) return null;
+
+  // Parse SOF0/SOF1/SOF2 marker for exact pixel dimensions and color components
+  let offset = 2;
+  let width = 0;
+  let height = 0;
+  let components = 3;
+
+  while (offset + 9 < jpeg.byteLength) {
+    if (jpeg[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    while (offset < jpeg.byteLength && jpeg[offset] === 0xff) {
+      offset += 1;
+    }
+    if (offset >= jpeg.byteLength) break;
+    const marker = jpeg[offset];
+    offset += 1;
+
+    if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+    if (offset + 2 > jpeg.byteLength) break;
+    const segmentLength = (jpeg[offset] << 8) | jpeg[offset + 1];
+    if (segmentLength < 2 || offset + segmentLength > jpeg.byteLength) break;
+
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (segmentLength >= 8) {
+        height = (jpeg[offset + 3] << 8) | jpeg[offset + 4];
+        width = (jpeg[offset + 5] << 8) | jpeg[offset + 6];
+        components = jpeg[offset + 7] || 3;
+      }
+      break;
+    }
+    offset += segmentLength;
+  }
+
+  if (width <= 0 || height <= 0) return null;
+
+  const colorSpace = components === 1 ? '/DeviceGray' : components === 4 ? '/DeviceCMYK' : '/DeviceRGB';
+  const enc = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const offsets: number[] = [0];
+  let cursor = 0;
+
+  const pushBytes = (bytes: Uint8Array) => {
+    chunks.push(bytes);
+    cursor += bytes.byteLength;
+  };
+  const pushStr = (text: string) => pushBytes(enc.encode(text));
+
+  pushStr('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n');
+
+  offsets.push(cursor);
+  pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+  offsets.push(cursor);
+  pushStr('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
+
+  offsets.push(cursor);
+  pushStr(
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 4 0 R >> >> /MediaBox [0 0 ${width} ${height}] /Contents 5 0 R >>\nendobj\n`
+  );
+
+  offsets.push(cursor);
+  pushStr(
+    `4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace ${colorSpace} /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.byteLength} >>\nstream\n`
+  );
+  pushBytes(jpeg);
+  pushStr('\nendstream\nendobj\n');
+
+  const contentStream = `q\n${width} 0 0 ${height} 0 0 cm\n/Im0 Do\nQ\n`;
+  offsets.push(cursor);
+  pushStr(
+    `5 0 obj\n<< /Length ${enc.encode(contentStream).byteLength} >>\nstream\n${contentStream}endstream\nendobj\n`
+  );
+
+  const xrefOffset = cursor;
+  pushStr(`xref\n0 ${offsets.length}\n`);
+  pushStr('0000000000 65535 f \n');
+  for (let i = 1; i < offsets.length; i++) {
+    pushStr(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+  }
+  pushStr(
+    `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`
+  );
+
+  const out = new Uint8Array(cursor);
+  let pos = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return out;
 }

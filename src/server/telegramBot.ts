@@ -7,11 +7,16 @@ import {
   SAMPLE_FILENAME,
   formatBytes,
   formatRenamedFilename,
+  formatRenamedWithExtension,
   hasPdfMagicBytes,
+  isBinLikeFileName,
+  isJpegBytes,
+  isPngBytes,
   isValidPdfFileName,
   sanitizePrefix,
   shouldInspectBytesForPdf,
   shouldUseCaptionAsName,
+  wrapJpegInPdf,
 } from '../lib/rename.ts';
 import type {
   BotInfo,
@@ -938,19 +943,64 @@ export class EfaydaTelegramBot {
           : new Error('Failed downloading file from Telegram.');
       }
 
-      // For extensionless or octet-stream uploads, verify actual %PDF magic bytes
+      // Handle extensionless, octet-stream, or .bin files (such as @FaydaIdDownloaderbot uv.bin)
+      let outputName = renamedName;
+      let outputBytes: ArrayBuffer | Uint8Array = fileBuffer;
+      let outputMime = 'application/pdf';
+
       if (inspectBytes && !hasPdfMagicBytes(fileBuffer)) {
-        await this.callTelegram('sendMessage', {
-          chat_id: chatId,
-          ...(threadId ? { message_thread_id: threadId } : {}),
-          text: this.state.settings.bilingualReplies
-            ? '⚠️ Only PDF files are supported. Please send a .pdf document.\n⚠️ የሚደገፈው የPDF ፋይል ብቻ ነው።'
-            : '⚠️ Only PDF files are supported. Please send a .pdf document.',
-        }).catch(() => {});
-        return;
+        if (isJpegBytes(fileBuffer)) {
+          const wrappedPdf = wrapJpegInPdf(fileBuffer);
+          if (wrappedPdf) {
+            outputBytes = wrappedPdf;
+            outputName = renamedName;
+            outputMime = 'application/pdf';
+          } else {
+            outputName = formatRenamedWithExtension(
+              originalName,
+              style,
+              customCaption,
+              this.state.settings.prefix,
+              '.jpg'
+            );
+            outputMime = 'image/jpeg';
+          }
+        } else if (isPngBytes(fileBuffer)) {
+          outputName = formatRenamedWithExtension(
+            originalName,
+            style,
+            customCaption,
+            this.state.settings.prefix,
+            '.png'
+          );
+          outputMime = 'image/png';
+        } else if (isBinLikeFileName(originalName)) {
+          // Never reject .bin files from Fayda downloader bots — rename with efayda prefix and preserve original bytes
+          outputName = formatRenamedWithExtension(
+            originalName,
+            style,
+            customCaption,
+            this.state.settings.prefix,
+            '.bin'
+          );
+          outputMime = doc.mime_type || 'application/octet-stream';
+        } else {
+          await this.callTelegram('sendMessage', {
+            chat_id: chatId,
+            ...(threadId ? { message_thread_id: threadId } : {}),
+            text: this.state.settings.bilingualReplies
+              ? '⚠️ Only PDF files are supported. Please send a .pdf document.\n⚠️ የሚደገፈው የPDF ፋይል ብቻ ነው።'
+              : '⚠️ Only PDF files are supported. Please send a .pdf document.',
+          }).catch(() => {});
+          return;
+        }
       }
 
-      const pdfBlob = new Blob([fileBuffer], { type: 'application/pdf' });
+      const blobPart: BlobPart =
+        outputBytes instanceof Uint8Array
+          ? Uint8Array.from(outputBytes).buffer
+          : outputBytes;
+      const outputBlob = new Blob([blobPart], { type: outputMime });
 
       const captionParts: string[] = [];
       if (this.state.settings.includeReadyCaption) {
@@ -971,33 +1021,35 @@ export class EfaydaTelegramBot {
           form.append('message_thread_id', String(threadId));
         }
         form.append('disable_content_type_detection', 'true');
-        form.append('document', pdfBlob, filename);
+        form.append('document', outputBlob, filename);
         if (captionParts.length > 0) {
           form.append('caption', captionParts.join('\n'));
         }
         return form;
       };
 
-      let finalSentName = renamedName;
+      let finalSentName = outputName;
       try {
-        await this.callTelegramWithRetry('sendDocument', () => buildForm(renamedName), {
+        await this.callTelegramWithRetry('sendDocument', () => buildForm(outputName), {
           timeoutMs: 90000,
           retries: 2,
         });
       } catch (uploadErr) {
         const coded = uploadErr as Error & { errorCode?: number };
-        // If Telegram rejects a rare Unicode/special filename, fall back to a clean ASCII name so the user always gets their PDF
+        // If Telegram rejects a rare Unicode/special filename, fall back to a clean ASCII name so the user always gets their file
         if (coded.errorCode === 400) {
-          const asciiSafe = renamedName
+          const extMatch = outputName.match(/\.[a-z0-9]+$/i);
+          const ext = extMatch ? extMatch[0].toLowerCase() : '.pdf';
+          const asciiSafe = outputName
             .normalize('NFKD')
             .replace(/[^\x20-\x7E]/g, '')
             .replace(/\s+/g, '_')
             .replace(/_+/g, '_')
             .replace(/^_+|_+$/g, '');
           const fallbackName =
-            asciiSafe && asciiSafe.toLowerCase().endsWith('.pdf') && asciiSafe.length > 4
+            asciiSafe && asciiSafe.toLowerCase().endsWith(ext) && asciiSafe.length > ext.length
               ? asciiSafe
-              : `${sanitizePrefix(this.state.settings.prefix)}_document.pdf`;
+              : `${sanitizePrefix(this.state.settings.prefix)}_document${ext}`;
           finalSentName = fallbackName;
           await this.callTelegramWithRetry('sendDocument', () => buildForm(fallbackName), {
             timeoutMs: 90000,
